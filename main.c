@@ -10,6 +10,8 @@
 #include <poll.h>
 #include <time.h>
 
+#include "lib/include/png.h"
+
 #define FAIL(msg) do {          \
     perror(msg);                \
     ret = -errno;               \
@@ -89,7 +91,8 @@ int main() {
 
     poll_list[0] = (struct pollfd){ .fd = fd, .events = POLLIN };
     poll_list[1] = (struct pollfd){ .fd = bcast_fd, .events = POLLIN };
-    nfds_t nfds = 2;
+    poll_list[2] = (struct pollfd){ .fd=STDIN_FILENO, .events = POLLIN};
+    nfds_t nfds = 3;
 
     conn_list = malloc(sizeof(Conn_list) * MAX_CONN);
     CHECK_FAIL(conn_list == NULL, "malloc conn_list");
@@ -110,7 +113,8 @@ int main() {
     ping(bcast_fd, bcast_reach, self_data_port);
 
     char buffer[64500];
-
+    char *tokens;
+    FILE *f;
     while (1) {
 
         // list : list of connected peers
@@ -119,6 +123,7 @@ int main() {
         // stream vid
         // stream desktop
         
+
         uint64_t elapsed = now_ms() - last_ping;
         int timeout = (elapsed >= PING_INTERVAL_MS) ? 0 : (int)(PING_INTERVAL_MS - elapsed);
 
@@ -163,6 +168,94 @@ int main() {
                                     (struct sockaddr *)&sender, &sender_len);
                 if (n > 0 && (buffer[n] = '\0', sscanf(buffer, "HELLO:%hu", &peer_port) != 1 )) {
                     printf("[%s:%u]: %s\n", inet_ntoa(sender.sin_addr), ntohs(sender.sin_port), buffer);
+                }
+            }
+
+            if(poll_list[2].revents & POLLIN) {
+                char cmd[256];
+                if(fgets(cmd, sizeof cmd, stdin)!=NULL){
+                    cmd[strcspn(cmd,"\r\n")] = '\0';
+                    if(strcmp(cmd,"list")==0){
+                        if(conns==0){
+                            printf("empty list...\n");
+                        }else{
+                            //printf("%ld\n", conns);
+                            for(int i=0; i<conns; i++){
+                                printf("%s:%d\n", inet_ntoa(conn_list[i].sock.sin_addr), ntohs(conn_list[i].sock.sin_port));
+                            }
+                        }
+                    }else{
+                        char *action = strtok(cmd, " \n");
+                        if(action!=NULL && strcmp(action, "stream")==0){
+                            char *filename = strtok(NULL, "\n");
+                            if(filename!=NULL){
+                                if((f=fopen(filename, "rb"))==NULL){
+                                    perror("fopen");
+                                    continue;
+                                }
+
+                                unsigned char header[12];
+                                size_t header_read = fread(header, 1, 12, f);
+                                fseek(f, 0, SEEK_SET);
+
+                                if (header_read < 8) {
+                                    printf("File too small\n");
+                                    fclose(f);
+                                    continue;
+                                }
+                                
+                                if(is_png_file(header)){
+                                    char *buffer = file_buffer_png(f);
+                                    fclose(f);
+                                    if (!buffer) { printf("Failed to read PNG file\n"); continue; }
+
+                                    if (!verify_png_header(buffer, true)) {
+                                        printf("Not a valid PNG file\n");
+                                        free(buffer);
+                                        return 1;
+                                    }
+
+                                    Png *png = extract_png_structure(buffer);
+                                    //debug_png_info(png);
+
+                                    Idat *assembled = assemble_idat(png);
+                                    int bpp = get_bytes_per_pixel(png->color_type);
+                                    unsigned long expected_size = png->height * (1 + (png->width * bpp));
+                                    unsigned char *decompressed = decompress_assembled_idat(assembled, expected_size, false);
+                                    char *ascii_string;
+                                    if (decompressed) {
+                                        defilter_png(decompressed, png, bpp);
+                                        ascii_string = convert_png_to_ascii_string(decompressed, png);
+                                        free(decompressed);
+                                    }
+
+                                    if (assembled) {
+                                        if (assembled->chunk_data) free(assembled->chunk_data);
+                                        free(assembled);
+                                    }
+                                    printf("%s\n", ascii_string);
+                                    ssize_t sent;
+                                    for (size_t i = 0; i < conns; i++) {
+                                    
+                                        if((sent = sendto(
+                                            fd, ascii_string, strlen(ascii_string), 0,
+                                            (struct sockaddr *)&conn_list[i].sock, sizeof(conn_list[i].sock)))<0){
+
+                                            perror("sendto");                                    
+                                            
+                                    }
+                                    printf("Sent %zd bytes to %s:%u\n",
+                                                sent,
+                                                inet_ntoa(conn_list[i].sock.sin_addr),
+                                                ntohs(conn_list[i].sock.sin_port));
+                                            }
+                                }else{
+                                    printf("isnt png\n");
+                                }
+                            }
+                        }
+                        
+                    }
                 }
             }
         }
