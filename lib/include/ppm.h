@@ -3,4 +3,4 @@
 
 int save_ppm(const char *filename, unsigned char* rgb_data, int width, int height);
 
-#endif PPM_H
+#endif // PPM_H
