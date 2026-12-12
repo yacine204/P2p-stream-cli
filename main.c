@@ -23,15 +23,29 @@
     if (condition)                      \
         FAIL(msg);                      \
 } while (0)
-
+#define MAX_HDR 64
 #define MAX_CONN 100
 #define PING_INTERVAL_MS 10000
 #define MAX_MSG_LEN 65507
+#define MAX_PAYLOAD (MAX_MSG_LEN - MAX_HDR)
 
 typedef struct {
     struct sockaddr_in sock;
     bool alive;
 } Conn_list;
+
+typedef struct{
+    uint32_t msg_id;
+    char** chunks;
+    size_t *lens;
+    size_t n_chunks;
+    size_t n_peers;
+    struct sockaddr_in peers[MAX_CONN];
+    bool acked[MAX_CONN];
+    bool sent[MAX_CONN];
+    int retries;
+    uint32_t port;
+}pending_stream;
 
 bool sock_in_conn(const struct sockaddr_in *node, const Conn_list *list, size_t list_n) {
     for (size_t i = 0; i < list_n; i++) {
@@ -58,7 +72,7 @@ uint64_t now_ms(void) {
 }
 
 char **chunking(const char *buffer, size_t len, size_t *out_nchunks, size_t **out_lens){
-    size_t n_chunks = (len + MAX_MSG_LEN - 1) / MAX_MSG_LEN;
+    size_t n_chunks = (len + MAX_PAYLOAD - 1) / MAX_PAYLOAD;
 
     char **chunks = malloc(n_chunks * sizeof *chunks);
     size_t *lens = malloc(n_chunks * sizeof *lens);
@@ -66,7 +80,7 @@ char **chunking(const char *buffer, size_t len, size_t *out_nchunks, size_t **ou
 
     size_t off = 0;
     for (size_t i = 0; i < n_chunks; i++) {
-        size_t n = (len - off < MAX_MSG_LEN) ? (len - off) : MAX_MSG_LEN;
+        size_t n = (len - off < MAX_PAYLOAD) ? (len - off) : MAX_PAYLOAD;
         chunks[i] = malloc(n);
         if (!chunks[i]) {
             for (size_t j = 0; j < i; j++) free(chunks[j]);
@@ -82,6 +96,8 @@ char **chunking(const char *buffer, size_t len, size_t *out_nchunks, size_t **ou
     *out_lens    = lens;
     return chunks;
 }
+
+
 
 int main() {
     int ret = 0;
@@ -140,9 +156,13 @@ int main() {
     uint64_t last_ping = now_ms();
     ping(bcast_fd, bcast_reach, self_data_port);
 
-    char buffer[64500];
-    char *tokens;
+    char buffer[MAX_MSG_LEN+1];
+    
+
     FILE *f;
+    pending_stream ps[MAX_CONN]; 
+    int ps_count = 0;
+
     while (1) {
 
         // list : list of connected peers
@@ -194,9 +214,78 @@ int main() {
                 uint16_t peer_port = 0;
                 ssize_t n = recvfrom(poll_list[0].fd, buffer, sizeof(buffer) - 1, 0,
                                     (struct sockaddr *)&sender, &sender_len);
-                if (n > 0 && (buffer[n] = '\0', sscanf(buffer, "HELLO:%hu", &peer_port) != 1 )) {
-                    printf("[%s:%u]: \n%s\n", inet_ntoa(sender.sin_addr), ntohs(sender.sin_port), buffer);
-                }
+                if (n > 0){
+                    buffer[n]='\0';
+                    fprintf(stderr, "[recv %zd bytes from %s:%u] ",
+                    n, inet_ntoa(sender.sin_addr), ntohs(sender.sin_port));
+                    fwrite(buffer, 1, n, stdout);
+                    fputc('\n', stdout);
+                    char verb[16];
+                    if (sscanf(buffer, "%15s", verb) == 1) {
+                        if (strcmp(verb, "ANNOUNCE") == 0) {
+                            uint32_t port, id;
+                            char filename[1024];
+                            size_t n_chunk;
+                            if (sscanf(buffer, "ANNOUNCE %u %u %255s %zu",
+                                    &port, &id, filename, &n_chunk) == 4) {
+                                char ack[64];
+                                int alen = snprintf(ack, sizeof ack, "ACK %u", id);
+                                sendto(fd, ack, alen, 0, (struct sockaddr *)&sender, sender_len);
+                            }
+                        } else if (strcmp(verb, "ACK") == 0) {
+                            uint32_t id;
+                            if(sscanf(buffer,"ACK %u", &id)==1){
+                                int idx=-1;
+                                for (int i=0 ; i<ps_count; i++){
+                                    if(ps[i].msg_id==id) {idx=i; break;}
+                                }
+
+                                if(idx<0){
+                                    fprintf(stderr, "ACK for unknown msg_id %u\n", id);
+                                }else{
+                                    int peer = -1;
+                                    for(size_t c=0; c<ps[idx].n_peers; c++){
+                                        if(ps[idx].peers[c].sin_addr.s_addr == sender.sin_addr.s_addr &&
+                                            ps[idx].peers[c].sin_port == sender.sin_port){
+                                                peer = (int)c;
+                                                break;
+                                            }
+                                    }
+
+                                    if(peer<0){
+                                        fprintf(stderr, "Ack from unknown peer\n");
+                                    }else{
+                                        ps[idx].acked[peer]=true;
+                                        for(size_t i=0; i<ps[idx].n_chunks; i++){
+                                            char hdr[64];
+                                            int hlen = snprintf(hdr, sizeof hdr, "CHUNK %u %zu %zu ", id, i, ps[idx].n_chunks);
+                                            size_t total = (size_t)hlen + ps[idx].lens[i];
+                                            char *pkt = malloc(total);
+                                            if(!pkt) {perror("malloc"); break;}
+                                            memcpy(pkt, hdr, hlen);
+                                            memcpy(pkt + hlen, ps[idx].chunks[i], ps[idx].lens[i]);
+                                            ssize_t s = sendto(fd, pkt, total, 0, (struct sockaddr *)&sender, sender_len);
+                                            if (s < 0) perror("sendto chunk");
+                                            else if ((size_t)s != total)
+                                                fprintf(stderr, "short send %zd/%zu\n", s, total);
+                                            free(pkt);
+                                        }
+                                    }
+
+                                }
+
+                            }
+                        }else if (strcmp(verb, "CHUNK") == 0) {
+                            uint32_t id;
+                            size_t chunk_idx, n_chunks;
+                            int consumed = 0;
+
+                            if (sscanf(buffer, "CHUNK %u %zu %zu %n", &id, &chunk_idx, &n_chunks, &consumed) == 3) {
+                                fprintf(stderr, "%d", consumed);
+                            }
+                        }
+                    }
+                } 
             }
 
             if(poll_list[2].revents & POLLIN) {
@@ -277,14 +366,28 @@ int main() {
                                         static uint32_t next_msg_id = 0;
                                         uint32_t msg_id = next_msg_id++;
 
-                                        int len = snprintf(announce, sizeof announce, "ANNOUNCE %"PRIu32 " %s %zu", msg_id, filename, n_chunks);
+                                        int len = snprintf(announce, sizeof announce, "ANNOUNCE %d %"PRIu32 " %s %zu", ntohs(self.sin_port), msg_id, filename, n_chunks);
                                         if(len<0){
                                             perror("snprintf");
                                             continue;
                                         }
-                                        for (size_t c = 0; c < conns; c++) {
 
+                                        ps[ps_count] = (pending_stream){
+                                            .chunks=chunks, 
+                                            .msg_id=msg_id,
+                                            .n_chunks=n_chunks,
+                                            .lens=chunk_lens,
+                                            .n_peers=conns,
+                                            .retries=0,
+                                            
+                                        };
+                                        memset(ps[ps_count].sent, 0, MAX_CONN);
+                                        memset(ps[ps_count].acked, 0, MAX_CONN);
+
+                                        for (size_t c = 0; c < conns; c++) {
+                                            ps[ps_count].peers[c] = conn_list[c].sock;
                                             sendto(fd, announce, len, 0, (struct sockaddr*)&conn_list[c].sock, sizeof(conn_list[c].sock));
+                                            
                                             // for (size_t j = 0; j < n_chunks; j++) {
                                             //     ssize_t sent = sendto(fd, chunks[j], chunk_lens[j], 0,
                                             //                         (struct sockaddr *)&conn_list[c].sock,
@@ -297,6 +400,8 @@ int main() {
                                             //     }
                                             // }
                                         }
+
+                                        ps_count++;
                                     }else{
                                         for (size_t i = 0; i < conns; i++) {
                                             if((sent = sendto(
@@ -309,8 +414,6 @@ int main() {
                                             }
                                     }
 
-                                    
-                                    
                                 }else{
                                     printf("isnt png\n");
                                 }
