@@ -1,3 +1,4 @@
-- [ ] fragmentation on `ascii_string` (current problem if terminal is too wide (more ascii generated) will make the buffer bigger, fragment over 65,507 bytes per packet).
+- [x] fragmentation on `ascii_string` (current problem if terminal is too wide (more ascii generated) will make the buffer bigger, fragment over 65,507 bytes per packet).
+- [ ] add NACK (every 1 sec send a nack of all missing incoming streams, reciever (source) will send the missing packets again till we reach complete). can i use poll on timers?
 - [ ] commands:
   - [ ] up button (rewinds commands history)
